@@ -304,7 +304,8 @@ def capture_all(
     #
     # capture_hidden_states: adds activations["H"] (1 + T_i, L, D), HF's hidden_states[1:]; batched, no eager needed.
     #
-    # capture_normed_hidden_states: adds activations["HN"] (1 + T_i, L, D), rows = q_proj inputs of layers 1..L-1, then final-normed hidden_states[-1].
+    # capture_normed_hidden_states: adds activations["HN"] (1 + T_i, L, D), rows = q_proj inputs of layers 1..L-1, then final-normed hidden_states[-1],
+    # and activations["N"] (1 + T_i, L, D), the unshifted q_proj input of each layer (Q/K/V = linear maps of N at the same index).
     #
     # Returns a list of B (activations, generated_ids) pairs, or with
     # capture_generate_outputs, (activations, generated_ids, generate_outputs)
@@ -420,7 +421,7 @@ def capture_all(
 
     if all(not g for g in generated):
         views = (*VIEWS, *(["H"] if capture_hidden_states else []),
-                 *(["HN"] if capture_normed_hidden_states else []))
+                 *(["HN", "N"] if capture_normed_hidden_states else []))
         empty = [
             ({v: torch.empty(0) for v in views}, torch.empty(0, dtype=torch.long))
             for _ in range(B)
@@ -457,6 +458,7 @@ def capture_all(
             row_out["HN"] = (
                 torch.cat([rows["N"][:, 1:], rows["H"][:, -1:]], dim=1) if n_gen else torch.empty(0)
             )
+            row_out["N"] = rows["N"] if n_gen else torch.empty(0)
         gen_ids_tensor = torch.tensor(generated[i], dtype=torch.long, device=device)
         if not capture_generate_outputs:
             results.append((row_out, gen_ids_tensor))

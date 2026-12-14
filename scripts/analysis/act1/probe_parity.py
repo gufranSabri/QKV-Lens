@@ -20,7 +20,9 @@ from scripts.figures import style as fm
 from scripts.analysis.act2.pca_capacity_control import balanced_indices
 from src.config import load_config
 from src.extract.qkv_hooks import capture_all, left_pad_batch
-from src.extract.run_extraction import load_llm, parse_meta
+from src.extract.run_extraction import (
+    build_prompt_ids, load_llm, parse_meta, resolve_stop_tokens, truncate_runon,
+)
 from src.utils.progress import progress
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
@@ -31,11 +33,11 @@ N_FOLDS = 5
 N_BOOT = 1000
 SEED = 0
 C_GRID = (1e-4, 1e-3, 1e-2, 1e-1)
-CAPTURED_VIEWS = ("Q", "K", "V", "H")   # stored per example
-PROBE_VIEWS = ("Q", "K", "V", "QKV", "H")   # QKV is Q+K+V concatenated at probe time
-PLOT_VIEWS = ("Q", "K", "V", "H")   # QKV kept in the CSV but left off the figure
+CAPTURED_VIEWS = ("Q", "K", "V", "H", "N")   # stored per example
+PROBE_VIEWS = ("Q", "K", "V", "QKV", "H", "N")   # QKV is Q+K+V concatenated at probe time
+PLOT_VIEWS = ("Q", "K", "V", "H", "N")   # QKV kept in the CSV but left off the figure
 VIEW_COLOUR = {"Q": fm.BLUE, "K": fm.ORANGE, "V": fm.AQUA,
-               "QKV": fm.VIOLET, "H": fm.GRAY}
+               "QKV": fm.VIOLET, "H": fm.GRAY, "N": fm.MAGENTA}
 MODEL_PRETTY = {
     "llama3.1_8b": "LLaMA-3.1-8B",
     "opt_6.7b": "OPT-6.7B", "qwen2.5_7b": "Qwen2.5-7B",
@@ -63,7 +65,8 @@ def load_labeled_examples(cfg, n: int, seed: int = SEED) -> list[dict]:
     for i in idx:
         r = records[i]
         meta = parse_meta(root / r["dir"] / "meta.txt")
-        out.append({"idx": r["idx"], "prompt": meta["prompt"], "label": r["label"]})
+        out.append({"idx": r["idx"], "prompt": meta["prompt"], "label": r["label"],
+                    "response": meta["response"], "n_tokens": r["n_tokens"]})
     return out
 
 
@@ -111,31 +114,37 @@ def _done_indices(model_alias: str) -> set[int]:
 
 
 @torch.no_grad()
-def capture_batch(model, tokenizer, batch: list[dict], max_new_tokens: int) -> list[dict | None]:
+def capture_batch(model, tokenizer, batch: list[dict], cfg, stop_ids: list[int]) -> list[dict]:
+    # Same prompt ids, stop tokens, generation cap and run-on truncation as
+    # run_extraction.py; an example is kept only if it reproduces the labelled
+    # response and token count, and only its retained generated rows are averaged.
     device = next(model.parameters()).device
-    pad_id = tokenizer.eos_token_id or tokenizer.pad_token_id
-    stop_ids = [tokenizer.eos_token_id] if tokenizer.eos_token_id is not None else []
+    pad_id = tokenizer.eos_token_id if tokenizer.eos_token_id is not None else tokenizer.pad_token_id
 
-    prompt_ids = [tokenizer(ex["prompt"], return_tensors="pt")["input_ids"][0].to(device) for ex in batch]
+    prompt_ids = [build_prompt_ids(ex["prompt"], tokenizer, device) for ex in batch]
     input_ids, attention_mask = left_pad_batch(prompt_ids, pad_id, device)
     batch_out = capture_all(
-        model, input_ids, max_new_tokens=max_new_tokens, eos_token_id=stop_ids,
-        attention_mask=attention_mask, capture_hidden_states=True,
+        model, input_ids, max_new_tokens=cfg.dataset.max_new_tokens, eos_token_id=stop_ids,
+        attention_mask=attention_mask, capture_hidden_states=True, capture_normed_hidden_states=True,
     )
 
     out = []
     for ex, (activations, gen_ids) in zip(batch, batch_out):
-        if gen_ids.numel() == 0:
-            out.append(None)
+        kept_ids, response = truncate_runon(gen_ids, tokenizer)
+        n_keep = kept_ids.shape[0]
+        if cfg.extract.max_tokens:
+            n_keep = min(n_keep, cfg.extract.max_tokens)
+        if gen_ids.numel() == 0 or response != ex["response"] or n_keep != ex["n_tokens"]:
+            out.append({"idx": ex["idx"], "mismatch": True})
             continue
         out.append({
             "idx": ex["idx"], "label": ex["label"],
-            **{v: activations[v].mean(0).tolist() for v in CAPTURED_VIEWS},  # (L, D) token-mean
+            **{v: activations[v][1 : 1 + n_keep].mean(0).tolist() for v in CAPTURED_VIEWS},  # (L, D) token-mean
         })
     return out
 
 
-def run_capture(model_alias: str, cfg_path: str, n_examples: int, max_new_tokens: int,
+def run_capture(model_alias: str, cfg_path: str, n_examples: int,
                  batch_size: int, refresh: bool) -> bool:
     # Returns whether anything was actually captured this call.
     # Checkpoints one JSON line per example to a .partial.jsonl as soon as its
@@ -159,14 +168,14 @@ def run_capture(model_alias: str, cfg_path: str, n_examples: int, max_new_tokens
 
     print(f"{model_alias}: {len(todo)}/{len(examples)} example(s) left to capture", flush=True)
     model, tokenizer = load_llm(cfg)
+    stop_ids = resolve_stop_tokens(tokenizer, model)
     batches = [todo[i : i + batch_size] for i in range(0, len(todo), batch_size)]
     try:
         with open(part_path, "a") as fh, open(index_path, "a") as idx_fh:
             for batch in progress(batches, desc=f"act1 capture {model_alias}", ncols=100):
-                for row in capture_batch(model, tokenizer, batch, max_new_tokens):
-                    if row is not None:
-                        fh.write(json.dumps(row) + "\n")
-                        idx_fh.write(f"{row['idx']}\n")
+                for row in capture_batch(model, tokenizer, batch, cfg, stop_ids):
+                    fh.write(json.dumps(row) + "\n")
+                    idx_fh.write(f"{row['idx']}\n")
                 fh.flush()
                 idx_fh.flush()
     finally:
@@ -199,16 +208,19 @@ def finalize_cache(model_alias: str, force: bool = False) -> dict | None:
             except json.JSONDecodeError:
                 continue  # truncated last line from a hard kill mid-write
             rows_by_idx[row["idx"]] = row  # last write for a given idx wins
-    rows = sorted(rows_by_idx.values(), key=lambda r: r["idx"])
+    n_mismatch = sum(1 for r in rows_by_idx.values() if r.get("mismatch"))
+    rows = sorted((r for r in rows_by_idx.values() if not r.get("mismatch")), key=lambda r: r["idx"])
 
     data = {v: np.array([r[v] for r in rows], dtype=np.float32) for v in CAPTURED_VIEWS}
     data["y"] = np.array([r["label"] for r in rows], dtype=np.int64)
+    data["n_mismatch"] = np.array(n_mismatch)
 
     tmp = cache.with_name(cache.name + ".tmp.npz")
     with open(tmp, "wb") as fh:
         np.savez(fh, **data)
     tmp.rename(cache)
-    print(f"wrote {cache} ({len(rows)} examples)")
+    print(f"wrote {cache} ({len(rows)} examples kept, {n_mismatch} excluded: "
+          f"regenerated response differs from the labelled one)")
     return data
 
 
@@ -247,29 +259,36 @@ def bootstrap_delta(a_auroc: np.ndarray, b_auroc: np.ndarray, rng) -> tuple[floa
     return float(diffs.mean()), float(lo), float(hi)
 
 
-def view_features(data: dict, view: str, l: int) -> np.ndarray:
+def view_features(data: dict, view: str, l: int, n_segments: int | None = None) -> np.ndarray:
+    def one(v):
+        x = data[v][:, l, :]
+        return x if n_segments is None else x.reshape(len(x), n_segments, -1).mean(-1)
     if view == "QKV":
-        return np.concatenate([data[v][:, l, :] for v in "QKV"], axis=1)
-    return data[view][:, l, :]
+        return np.concatenate([one(v) for v in "QKV"], axis=1)
+    return one(view)
 
 
-def probe(model_alias: str, rng) -> dict:
+def probe(model_alias: str, n_segments: int | None, rng) -> dict:
     # Reads ONLY the finalized .npz cache -- no model load, no GPU. Safe to
     # re-run as often as needed while tuning the probe or the plots.
     data = dict(np.load(_cache_path(model_alias)))
     y = data["y"]
     L = data["H"].shape[1]
+    m = n_segments or L
     folds = list(StratifiedKFold(N_FOLDS, shuffle=True, random_state=SEED).split(np.zeros(len(y)), y))
+    print(f"  n={len(y)} kept, {int(data['n_mismatch'])} excluded as response mismatches, M={m}", flush=True)
 
-    per_layer = {}
+    per_layer, pooled = {}, {}
     for l in range(L):
         row = {v: cv_auroc(view_features(data, v, l), y, folds) for v in PROBE_VIEWS}
         per_layer[l] = row
-        delta_q = bootstrap_delta(row["Q"], row["H"], rng)
+        pooled[l] = {v: cv_auroc(view_features(data, v, l, m), y, folds) for v in PROBE_VIEWS}
+        delta_q = bootstrap_delta(row["Q"], row["N"], rng)
         print(f"  layer {l:2d}  " + "  ".join(f"{v} {row[v].mean():.3f}" for v in PROBE_VIEWS)
-              + f"  ΔQ-H {100*delta_q[0]:+.2f} [{100*delta_q[1]:+.2f},{100*delta_q[2]:+.2f}]", flush=True)
+              + f"  ΔQ-N {100*delta_q[0]:+.2f} [{100*delta_q[1]:+.2f},{100*delta_q[2]:+.2f}]", flush=True)
 
-    return {"model": model_alias, "n": len(y), "L": L, "per_layer": per_layer}
+    return {"model": model_alias, "n": len(y), "n_mismatch": int(data["n_mismatch"]), "L": L, "M": m,
+            "per_layer": per_layer, "pooled": pooled}
 
 
 def write_table(results: list[dict], rng) -> None:
@@ -277,16 +296,35 @@ def write_table(results: list[dict], rng) -> None:
     path = OUT_TAB / "probe_parity.csv"
     with open(path, "w", newline="") as fh:
         w = csv.writer(fh)
-        w.writerow(["model", "n", "layer", "view", "auroc_mean", "auroc_sd",
-                    "delta_vs_H", "delta_lo", "delta_hi"])
+        w.writerow(["model", "n", "n_mismatch", "layer", "view", "auroc_mean", "auroc_sd",
+                    "delta_vs_H", "delta_lo", "delta_hi",
+                    "delta_vs_N", "delta_vs_N_lo", "delta_vs_N_hi"])
         for res in results:
             for l, row in res["per_layer"].items():
                 for v in PROBE_VIEWS:
-                    delta = (0.0, 0.0, 0.0) if v == "H" else bootstrap_delta(row[v], row["H"], rng)
-                    w.writerow([res["model"], res["n"], l, v,
+                    dh = (0.0, 0.0, 0.0) if v == "H" else bootstrap_delta(row[v], row["H"], rng)
+                    dn = (0.0, 0.0, 0.0) if v == "N" else bootstrap_delta(row[v], row["N"], rng)
+                    w.writerow([res["model"], res["n"], res["n_mismatch"], l, v,
                                 f"{row[v].mean():.5f}", f"{row[v].std():.5f}",
-                                f"{delta[0]:.5f}", f"{delta[1]:.5f}", f"{delta[2]:.5f}"])
+                                *(f"{x:.5f}" for x in (*dh, *dn))])
     print("wrote", path)
+
+    path = OUT_TAB / "pooling_cost.csv"
+    with open(path, "w", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["model", "n", "n_segments", "layer", "view", "auroc_unpooled", "auroc_pooled", "pooling_cost"])
+        for res in results:
+            for l in res["per_layer"]:
+                for v in PROBE_VIEWS:
+                    a, b = res["per_layer"][l][v].mean(), res["pooled"][l][v].mean()
+                    w.writerow([res["model"], res["n"], res["M"], l, v,
+                                f"{a:.5f}", f"{b:.5f}", f"{a - b:.5f}"])
+    print("wrote", path)
+    for res in results:
+        cost = {v: 100 * np.mean([res["per_layer"][l][v].mean() - res["pooled"][l][v].mean()
+                                  for l in res["per_layer"]]) for v in PROBE_VIEWS}
+        print(f"  {res['model']} mean pooling cost (AUROC pts): "
+              + "  ".join(f"{v} {cost[v]:+.2f}" for v in PROBE_VIEWS), flush=True)
 
 
 def _tick_step(n_layers: int, step: int = 5) -> list[int]:
@@ -344,16 +382,20 @@ def fig_layer_auroc(results: list[dict]) -> None:
         how_to_read=(
             "Each panel is one LLM; x-axis is transformer layer (1-indexed, "
             "ticked every 5). Each line is a linear probe's mean 5-fold CV "
-            "AUROC at that layer, trained on that layer's raw, unpooled "
-            "per-token features: Q, K, V (the pre-attention projections) and "
-            "H (the raw residual stream). QKV is computed and kept in "
-            "probe_parity.csv but left off this figure to reduce clutter."
+            "AUROC at that layer, trained on that layer's full-width vector "
+            "(no segment pooling), averaged over the generated tokens kept "
+            "after run-on truncation: Q, K, V (the pre-attention projections), "
+            "N (the normalized input that Q, K, V at that layer are linear "
+            "maps of) and H (the residual stream output of that layer). "
+            "Examples whose regenerated response differs from the labelled "
+            "one are excluded. QKV is computed and kept in probe_parity.csv "
+            "but left off this figure to reduce clutter."
         ),
         interpretation=(
             "; ".join(
-                f"{MODEL_PRETTY.get(res['model'], res['model'])}: peak Q "
-                f"{best_layer(res, 'Q')[1]:.1f} at layer {best_layer(res, 'Q')[0]}, "
-                f"peak H {best_layer(res, 'H')[1]:.1f} at layer {best_layer(res, 'H')[0]}"
+                f"{MODEL_PRETTY.get(res['model'], res['model'])}: "
+                + ", ".join(f"peak {v} {best_layer(res, v)[1]:.1f} at layer {best_layer(res, v)[0]}"
+                            for v in ("Q", "N", "H"))
                 for res in results
             )
         ),
@@ -366,7 +408,6 @@ def main():
     ap.add_argument("--configs", nargs="+", required=True,
                      help="pairs of alias=path, e.g. llama3.1_8b=configs/triviaqa/llama3.1_8b.yaml")
     ap.add_argument("--n-examples", type=int, default=600)
-    ap.add_argument("--max-new-tokens", type=int, default=64)
     ap.add_argument("--batch-size", type=int, default=8)
     ap.add_argument("--stage", choices=("capture", "probe", "plot", "all"), default="all",
                      help="capture: GPU generation, resumable. probe: CV + tables, cache-only. "
@@ -379,8 +420,7 @@ def main():
     if args.stage in ("capture", "all"):
         for alias, path in pairs:
             print(f"=== capture {alias} ===", flush=True)
-            captured = run_capture(alias, path, args.n_examples, args.max_new_tokens,
-                                    args.batch_size, args.refresh)
+            captured = run_capture(alias, path, args.n_examples, args.batch_size, args.refresh)
             finalize_cache(alias, force=captured or args.refresh)
 
     if args.stage in ("probe", "all"):
@@ -403,9 +443,9 @@ def main():
         else:
             rng = np.random.default_rng(SEED)
             results = []
-            for alias, _ in pairs:
+            for alias, path in pairs:
                 print(f"=== probe {alias} ===", flush=True)
-                results.append(probe(alias, rng))
+                results.append(probe(alias, load_config(path).extract.n_segments, rng))
             write_table(results, rng)
             fig_layer_auroc(results)
 
