@@ -327,10 +327,6 @@ def write_table(results: list[dict], rng) -> None:
               + "  ".join(f"{v} {cost[v]:+.2f}" for v in PROBE_VIEWS), flush=True)
 
 
-def _tick_step(n_layers: int, step: int = 5) -> list[int]:
-    return list(range(step, n_layers + 1, step))
-
-
 def load_table(path: Path) -> list[dict]:
     # {model -> {layer -> {view -> mean_auroc}}}, read straight from the CSV
     # so the plot can be redrawn without rerunning capture/probe.
@@ -365,7 +361,7 @@ def fig_layer_auroc(results: list[dict]) -> None:
             all_means += means
             fm.halo_line(ax, [l + 1 for l in layers], means, VIEW_COLOUR[v], label=v)
         fm.layer_axis(ax, res["L"])
-        ax.set_xticks(_tick_step(res["L"]))
+        ax.tick_params(axis="x", labelsize=6)
         ax.set_ylim(top=max(all_means) + 10)
         if i == 0:
             ax.set_ylabel("AUROC")
@@ -381,7 +377,7 @@ def fig_layer_auroc(results: list[dict]) -> None:
         OUT_FIG, "probe_parity_by_layer",
         how_to_read=(
             "Each panel is one LLM; x-axis is transformer layer (1-indexed, "
-            "ticked every 5). Each line is a linear probe's mean 5-fold CV "
+            "ticked every layer). Each line is a linear probe's mean 5-fold CV "
             "AUROC at that layer, trained on that layer's full-width vector "
             "(no segment pooling), averaged over the generated tokens kept "
             "after run-on truncation: Q, K, V (the pre-attention projections), "

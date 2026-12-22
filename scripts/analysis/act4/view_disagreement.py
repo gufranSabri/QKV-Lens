@@ -189,10 +189,13 @@ def _mcnemar_matrix(results: list[dict]) -> tuple[list, float]:
 
 
 def _sig_pairs(res):
-    return sorted(
-        ((a, b, t["p"]) for (a, b), t in res["mcnemar"].items() if t["p"] < 0.05),
-        key=lambda x: x[2],
-    )
+    ranked = sorted(res["mcnemar"].items(), key=lambda x: x[1]["p"])
+    out, running = [], 0.0
+    for i, ((a, b), t) in enumerate(ranked):
+        running = max(running, min(1.0, (len(ranked) - i) * t["p"]))
+        if running < 0.05:
+            out.append((a, b, running))
+    return out
 
 
 def _mcnemar_how_to_read(results: list[dict], extra: str) -> str:
@@ -209,8 +212,8 @@ def _mcnemar_how_to_read(results: list[dict], extra: str) -> str:
 def _mcnemar_interpretation(results: list[dict]) -> str:
     return "; ".join(
         f"{MODEL_PRETTY.get(res['model'], res['model'])}: "
-        + (", ".join(f"{a}-{b} p={p:.4f}" for a, b, p in _sig_pairs(res)[:3])
-           if _sig_pairs(res) else "no pair significant at p<0.05")
+        + (", ".join(f"{a}-{b} adjusted p={p:.4f}" for a, b, p in _sig_pairs(res))
+           if _sig_pairs(res) else "no pair significant after Holm correction")
         for res in results
     )
 
@@ -235,8 +238,7 @@ def fig_mcnemar(results: list[dict]) -> None:
         ax.add_patch(Rectangle((-0.5, -0.5), n_views, n_views, fill=False,
                                 edgecolor=fm.INK, linewidth=0.8, zorder=4))
 
-        for (a, b), t in res["mcnemar"].items():
-            if t["p"] < 0.05:
+        for a, b, _ in _sig_pairs(res):
                 pi, pj = VIEWS.index(a), VIEWS.index(b)
                 mark_colour = "white" if mat[pi, pj] > 0.55 * vmax else fm.INK
                 ax.plot(pj, pi, marker="*", markersize=5, color=mark_colour,
@@ -267,9 +269,8 @@ def fig_mcnemar(results: list[dict]) -> None:
             "McNemar test -- a binomial test on the pair's discordant "
             "examples (cases where the two views disagree) checking whether "
             "one view rescues more of the other's misses than chance would "
-            "predict. A star marks pairs significant at p<0.05, the usual "
-            "threshold for treating the disagreement as real rather than "
-            "noise."
+            "predict. A star marks pairs with Holm-adjusted p<0.05 (ten tests "
+            "per model)."
         ),
         interpretation=_mcnemar_interpretation(results),
     )
@@ -297,12 +298,9 @@ def fig_only_one_right(results: list[dict]) -> None:
         vals = [100 * res["only_one_right"][c] for c in cats]
         xmax = max(xmax, max(vals))
         offset = (m_i - (n_models - 1) / 2) * bar_h
-        bars = ax.barh(ys + offset, vals, height=bar_h * 0.88,
+        ax.barh(ys + offset, vals, height=bar_h * 0.88,
                         color=model_colour[res["model"]], edgecolor=fm.INK, linewidth=0.6,
                         label=MODEL_PRETTY.get(res["model"], res["model"]), zorder=2)
-        for bar, v in zip(bars, vals):
-            ax.text(bar.get_width() + xmax * 0.015, bar.get_y() + bar.get_height() / 2,
-                    f"{v:.1f}", va="center", ha="left", fontsize=6.5, color=fm.INK, zorder=3)
 
     # Divider + gap between the 3 structural groups (all-correct / single-view
     # breakdown / all-wrong) so the grouping logic is visible, not just implied
@@ -315,8 +313,6 @@ def fig_only_one_right(results: list[dict]) -> None:
     ax.set_ylim(len(cats) - 0.4, -0.6)
     ax.set_xlim(0, xmax * 1.16)
     ax.set_xlabel("% Of Examples")
-    ax.xaxis.grid(True, color=fm.GRAY, linewidth=0.5, alpha=0.3, zorder=0)
-    ax.set_axisbelow(True)
     fm.legend(ax, loc="lower right")
     paths = fm.save(fig, OUT_FIG, "only_one_right")
 
@@ -324,7 +320,7 @@ def fig_only_one_right(results: list[dict]) -> None:
         OUT_FIG, "only_one_right",
         how_to_read=(
             "Horizontal grouped bar chart: one row per outcome category, one "
-            "bar colour per LLM, value labels at each bar's tip. For each of "
+            "bar colour per LLM. For each of "
             "the 600 examples, Q/K/V/H probes are each thresholded at P=0.5 "
             "(out-of-fold prediction) into correct/wrong, then examples are "
             "bucketed by how many of the 4 views agree with the true label: "

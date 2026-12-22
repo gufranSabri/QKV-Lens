@@ -111,14 +111,13 @@ def fig_cell_maps(results: list[dict]) -> None:
         for ax, v in zip(row, VIEWS):
             im = ax.imshow(res["d_maps"][v], cmap=fm.DIVERGING, vmin=-vmax, vmax=vmax,
                            aspect="auto", origin="lower", interpolation="nearest")
-            ax.set_xticks([])
-            ax.set_yticks([])
-            fm.panel_tag(ax, f"({tags[tag_i]})")
+            n_layers, n_segments = res["d_maps"][v].shape
+            ax.set_xticks([s - 1 for s in (1, 8, 16, 24, n_segments)], [1, 8, 16, 24, n_segments])
+            ax.set_yticks(range(n_layers), [l if l == 1 or l % 5 == 0 else "" for l in range(1, n_layers + 1)])
+            ax.tick_params(axis="y", length=2)
+            fm.panel_tag(ax, f"({tags[tag_i]}) {v}")
             tag_i += 1
         row[0].set_ylabel(f"{MODEL_PRETTY.get(res['model'], res['model'])}\nLayer")
-    for ax, v in zip(axes[0], VIEWS):
-        ax.text(0.5, 1.18, v, transform=ax.transAxes, ha="center", va="bottom",
-                fontweight="bold", fontsize=8.5)
     for ax in axes[-1]:
         ax.set_xlabel("Segment")
     cb = fig.colorbar(im, ax=axes.ravel().tolist(), shrink=0.8, label="Cohen's d")
